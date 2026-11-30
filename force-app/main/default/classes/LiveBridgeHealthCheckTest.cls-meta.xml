@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<ApexClass xmlns="http://soap.sforce.com/doc/xmlns/metadata/2006/04">
+    <apiVersion>68.0</apiVersion>
+    <status>Active</status>
+</ApexClass>
