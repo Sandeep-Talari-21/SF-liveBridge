@@ -1,0 +1,231 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Salesforce Pipeline — the reusable "worker"
+#
+# Never triggered directly. Environment workflows (sit.yml, later uat.yml /
+# prod.yml) and full-validate.yml call it with:
+#   - environment : GitHub Environment holding the org's secrets (SIT, UAT, PROD)
+#   - mode        : validate       → delta check-only deploy + tests (on PRs);
+#                                    saves the validation Id for quick deploy
+#                   deploy         → quick deploy the PR's validation if possible,
+#                                    otherwise a normal delta deploy with tests
+#                   full-validate  → check-only deploy of ALL of force-app (drift check)
+#   - base-ref    : commit/branch to diff against (not used by full-validate)
+# ─────────────────────────────────────────────────────────────────────────────
+name: Salesforce Pipeline (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: GitHub Environment holding the org's secrets (SIT, UAT, PROD)
+        required: true
+        type: string
+      mode:
+        description: "validate | deploy | full-validate"
+        required: true
+        type: string
+      base-ref:
+        description: Commit or branch to diff against (delta modes only)
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  actions: read        # download the validation Id artifact saved by the PR run
+  pull-requests: read  # find which PR a merge commit came from
+
+jobs:
+  salesforce:
+    name: ${{ inputs.mode }} → ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 60
+
+    env:
+      SF_DISABLE_TELEMETRY: "true"
+      SF_AUTOUPDATE_DISABLE: "true"
+      MODE: ${{ inputs.mode }}
+      BASE_REF: ${{ inputs.base-ref }}
+      TARGET_ENV: ${{ inputs.environment }}
+      # Each validation is saved under a name tied to the PR's latest commit,
+      # so the deploy after merge can find exactly that validation.
+      VALIDATION_ARTIFACT: sf-validation-${{ inputs.environment }}-${{ github.event.pull_request.head.sha || github.sha }}
+
+    steps:
+      # ── 1. Get the code ───────────────────────────────────────────────────
+      - name: Check out code
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history, needed to compare commits
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22   # the latest Salesforce CLI needs Node 22+
+
+      # ── 2. Install tools (the runner is a blank machine every time) ──────
+      - name: Install Salesforce CLI and sfdx-git-delta
+        run: |
+          npm install --global @salesforce/cli@2
+          # sfdx-git-delta is unsigned, so the CLI asks for confirmation; "y" answers it.
+          echo y | sf plugins install sfdx-git-delta@6.45.1
+          sf --version
+
+      # ── 3. Log in with JWT (same command tested locally in Step 2c) ──────
+      - name: Log in to Salesforce (JWT)
+        env:
+          SF_JWT_KEY: ${{ secrets.SF_JWT_KEY }}
+          SF_CONSUMER_KEY: ${{ secrets.SF_CONSUMER_KEY }}
+          SF_USERNAME: ${{ secrets.SF_USERNAME }}
+          SF_INSTANCE_URL: ${{ vars.SF_INSTANCE_URL }}
+        run: |
+          KEY_FILE="$RUNNER_TEMP/server.key"
+          printf '%s\n' "$SF_JWT_KEY" > "$KEY_FILE"
+          sf org login jwt \
+            --client-id "$SF_CONSUMER_KEY" \
+            --jwt-key-file "$KEY_FILE" \
+            --username "$SF_USERNAME" \
+            --instance-url "$SF_INSTANCE_URL" \
+            --alias target-org
+          rm -f "$KEY_FILE"
+
+      # ── 4. Work out what changed (delta modes only) ───────────────────────
+      #    Produces delta/package/package.xml (to deploy) and
+      #    delta/destructiveChanges/destructiveChanges.xml (to delete).
+      - name: Work out what changed (delta)
+        id: delta
+        if: inputs.mode != 'full-validate'
+        run: |
+          # On the very first push of a branch there is no "before" commit (all zeros).
+          if [[ "$BASE_REF" =~ ^0+$ ]]; then BASE_REF="HEAD~1"; fi
+
+          mkdir -p delta
+          sf sgd source delta \
+            --from "$BASE_REF" \
+            --to HEAD \
+            --source-dir force-app \
+            --output-dir delta
+
+          echo "──── package.xml (to deploy) ────"
+          cat delta/package/package.xml
+          echo "──── destructiveChanges.xml (to delete) ────"
+          cat delta/destructiveChanges/destructiveChanges.xml
+
+          has_deploy=false;  grep -q "<types>" delta/package/package.xml && has_deploy=true
+          has_delete=false;  grep -q "<types>" delta/destructiveChanges/destructiveChanges.xml && has_delete=true
+          has_changes=false; [[ "$has_deploy" == true || "$has_delete" == true ]] && has_changes=true
+          {
+            echo "has_deploy=$has_deploy"
+            echo "has_delete=$has_delete"
+            echo "has_changes=$has_changes"
+          } >> "$GITHUB_OUTPUT"
+
+          # The sf deploy arguments for this delta, reused by the steps below.
+          ARGS="--manifest delta/package/package.xml"
+          [[ "$has_delete" == true ]] && ARGS="$ARGS --post-destructive-changes delta/destructiveChanges/destructiveChanges.xml"
+          echo "delta_args=$ARGS" >> "$GITHUB_OUTPUT"
+
+          if [[ "$has_changes" == false ]]; then
+            echo "::notice::No Salesforce metadata changed — nothing to $MODE."
+            echo "### ℹ️ No Salesforce metadata changed — nothing to $MODE" >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      # ── 5a. VALIDATE: delta check-only deploy + tests (PRs) ──────────────
+      - name: Validate against org (check-only)
+        id: validate
+        if: inputs.mode == 'validate' && steps.delta.outputs.has_changes == 'true'
+        env:
+          DELTA_ARGS: ${{ steps.delta.outputs.delta_args }}
+        run: |
+          # shellcheck disable=SC2086
+          scripts/ci/run-deploy.sh validate --target-org target-org \
+            --test-level RunLocalTests --wait 60 $DELTA_ARGS
+
+      # Save the validation Id so the deploy after merge can quick deploy it.
+      - name: Save validation Id for quick deploy
+        if: steps.validate.outcome == 'success'
+        env:
+          DEPLOY_ID: ${{ steps.validate.outputs.deploy_id }}
+        run: |
+          mkdir -p validation
+          echo "$DEPLOY_ID" > validation/deploy-id.txt
+          echo "Saved validation $DEPLOY_ID as artifact $VALIDATION_ARTIFACT"
+
+      - name: Upload validation Id
+        if: steps.validate.outcome == 'success'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.VALIDATION_ARTIFACT }}
+          path: validation/deploy-id.txt
+          retention-days: 10   # Salesforce only allows quick deploy within 10 days
+
+      # ── 5b. FULL VALIDATE: entire force-app, check-only + tests ───────────
+      - name: Full validation of force-app (check-only)
+        if: inputs.mode == 'full-validate'
+        run: |
+          scripts/ci/run-deploy.sh validate --target-org target-org \
+            --source-dir force-app --test-level RunLocalTests --wait 60
+
+      # ── 5c. DEPLOY: try quick deploy first ───────────────────────────────
+      - name: Find the PR's validation
+        id: find
+        if: inputs.mode == 'deploy' && steps.delta.outputs.has_changes == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          # Which PR did this merge commit come from, and what was its last commit?
+          PR_HEAD=$(gh api "repos/$REPO/commits/$GITHUB_SHA/pulls" --jq '.[0].head.sha // empty' || true)
+          if [[ -z "$PR_HEAD" ]]; then
+            echo "No PR found for $GITHUB_SHA — will do a normal deploy."
+            exit 0
+          fi
+          echo "Merged PR's last commit: $PR_HEAD"
+
+          NAME="sf-validation-$TARGET_ENV-$PR_HEAD"
+          ART_ID=$(gh api "repos/$REPO/actions/artifacts?name=$NAME&per_page=1" \
+                   --jq '[.artifacts[] | select(.expired == false)][0].id // empty' || true)
+          if [[ -z "$ART_ID" ]]; then
+            echo "No saved validation ($NAME) — will do a normal deploy."
+            exit 0
+          fi
+
+          gh api "repos/$REPO/actions/artifacts/$ART_ID/zip" > "$RUNNER_TEMP/validation.zip"
+          unzip -o -q "$RUNNER_TEMP/validation.zip" -d "$RUNNER_TEMP/validation"
+          VALIDATION_ID=$(tr -d '[:space:]' < "$RUNNER_TEMP/validation/deploy-id.txt")
+          echo "Found validation $VALIDATION_ID from the PR."
+          echo "validation_id=$VALIDATION_ID" >> "$GITHUB_OUTPUT"
+
+      # Quick deploy = "deploy what you already validated" — no re-running tests.
+      # Salesforce refuses if the validation is >10 days old or the org changed
+      # since; continue-on-error lets the normal deploy below take over.
+      - name: Quick deploy (reuse PR validation)
+        id: quick
+        if: steps.find.outputs.validation_id != ''
+        continue-on-error: true
+        env:
+          VALIDATION_ID: ${{ steps.find.outputs.validation_id }}
+        run: |
+          sf project deploy quick --job-id "$VALIDATION_ID" --target-org target-org --wait 30
+          echo "### ⚡ Quick deployed validation \`$VALIDATION_ID\`" >> "$GITHUB_STEP_SUMMARY"
+
+      # ── 5d. DEPLOY: normal delta deploy with tests (fallback) ────────────
+      - name: Deploy to org (with tests)
+        if: >-
+          inputs.mode == 'deploy' &&
+          steps.delta.outputs.has_changes == 'true' &&
+          steps.quick.outcome != 'success'
+        env:
+          DELTA_ARGS: ${{ steps.delta.outputs.delta_args }}
+        run: |
+          if [[ "${{ steps.quick.outcome }}" == "failure" ]]; then
+            echo "::warning::Quick deploy was refused — falling back to a normal deploy with tests."
+          fi
+          # shellcheck disable=SC2086
+          scripts/ci/run-deploy.sh start --target-org target-org \
+            --test-level RunLocalTests --wait 60 $DELTA_ARGS
+
+      - name: Log out
+        if: always()
+        run: sf org logout --target-org target-org --no-prompt || true

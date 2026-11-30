@@ -1,0 +1,39 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Full validation — manual "Run workflow" button
+#
+# Check-only deploy of the ENTIRE force-app folder (not just a delta) plus all
+# local Apex tests, against the chosen org. Nothing changes in the org.
+#
+# Use it to catch DRIFT: someone changed the org directly, or the repo and the
+# org no longer match. Run from: Actions → "Full validation" → Run workflow,
+# choosing the branch whose code should be checked (e.g. develop for SIT).
+# ─────────────────────────────────────────────────────────────────────────────
+name: Full validation (manual)
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Org to validate against
+        type: choice
+        options: [SIT]     # add UAT / PROD when those orgs exist
+        default: SIT
+
+permissions:
+  contents: read
+
+jobs:
+  code-quality:
+    uses: ./.github/workflows/code-quality.yml
+
+  full-validate:
+    needs: code-quality
+    uses: ./.github/workflows/salesforce-pipeline.yml
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    with:
+      environment: ${{ inputs.environment }}
+      mode: full-validate
+    secrets: inherit

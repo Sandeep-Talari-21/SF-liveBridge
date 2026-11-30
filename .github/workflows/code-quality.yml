@@ -1,0 +1,92 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Code Quality — reusable static analysis with Salesforce Code Analyzer
+#
+# Reads the code WITHOUT running it and flags problems (SOQL in loops, missing
+# sharing, insecure patterns, LWC/JS issues, Flow issues...). No org needed.
+#
+# Severity: 1 Critical · 2 High · 3 Moderate · 4 Low · 5 Info
+# The job FAILS on Critical/High (threshold 2) and only reports the rest.
+# ─────────────────────────────────────────────────────────────────────────────
+name: Code Quality (reusable)
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  scan:
+    name: Code quality (Salesforce Code Analyzer)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SF_DISABLE_TELEMETRY: "true"
+      SF_AUTOUPDATE_DISABLE: "true"
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      # Code Analyzer's engines need: Node (ESLint, RetireJS), Java (PMD), Python (Flow scanner)
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22   # the latest Salesforce CLI needs Node 22+
+
+      - name: Set up Java (for PMD)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Python (for the Flow scanner)
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Salesforce CLI and Code Analyzer
+        run: |
+          npm install --global @salesforce/cli@2
+          sf plugins install code-analyzer@5
+          sf code-analyzer --help > /dev/null && echo "Code Analyzer ready"
+
+      - name: Run Code Analyzer
+        run: |
+          sf code-analyzer run \
+            --workspace force-app \
+            --rule-selector Recommended \
+            --severity-threshold 2 \
+            --view detail \
+            --output-file code-analyzer-results.html \
+            --output-file code-analyzer-results.json
+
+      # Runs even if the scan failed, so the report is always available.
+      - name: Write summary
+        if: always()
+        run: |
+          if [[ ! -f code-analyzer-results.json ]]; then
+            echo "### Code quality — no results file (scan did not complete)" >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          jq -r '
+            .violationCounts as $c |
+            "### Code quality — \($c.total) violation(s)",
+            "",
+            "| Critical | High | Moderate | Low | Info |",
+            "|---|---|---|---|---|",
+            "| \($c.sev1) | \($c.sev2) | \($c.sev3) | \($c.sev4) | \($c.sev5) |",
+            "",
+            "_Fails on Critical/High. Download the **code-analyzer-report** artifact for details._"
+          ' code-analyzer-results.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: code-analyzer-report
+          path: |
+            code-analyzer-results.html
+            code-analyzer-results.json
+          if-no-files-found: ignore
+          retention-days: 14

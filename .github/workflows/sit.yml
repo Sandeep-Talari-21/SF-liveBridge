@@ -1,0 +1,60 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# SIT pipeline — the "dispatcher" for the develop branch
+#
+#   PR opened/updated into develop  →  ① code quality  →  ② VALIDATE against SIT
+#                                      (check-only; saves the validation Id)
+#   PR merged into develop          →  ③ QUICK DEPLOY the PR's validation to SIT
+#                                      (falls back to a normal deploy with tests)
+#
+# Merging a PR creates a push to develop, so "push" is the merge trigger.
+# (Branch protection will make merging a PR the only way to push to develop.)
+# ─────────────────────────────────────────────────────────────────────────────
+name: SIT (develop)
+
+on:
+  pull_request:
+    branches: [develop]
+    types: [opened, synchronize, reopened]
+  push:
+    branches: [develop]
+
+permissions:
+  contents: read
+
+# Only one SIT run per PR at a time: a new commit on the PR cancels the older
+# validation. Deployments queue up instead of being cancelled.
+concurrency:
+  group: sit-${{ github.event_name }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  code-quality:
+    if: github.event_name == 'pull_request'
+    uses: ./.github/workflows/code-quality.yml
+
+  validate:
+    if: github.event_name == 'pull_request'
+    needs: code-quality            # only validate against the org if the scan passed
+    uses: ./.github/workflows/salesforce-pipeline.yml
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    with:
+      environment: SIT
+      mode: validate
+      base-ref: origin/${{ github.base_ref }}   # compare the PR with develop
+    secrets: inherit
+
+  deploy:
+    if: github.event_name == 'push'
+    uses: ./.github/workflows/salesforce-pipeline.yml
+    permissions:
+      contents: read
+      actions: read                 # download the PR's validation Id
+      pull-requests: read           # find the PR behind the merge commit
+    with:
+      environment: SIT
+      mode: deploy
+      base-ref: ${{ github.event.before }}      # compare with develop before the merge
+    secrets: inherit
