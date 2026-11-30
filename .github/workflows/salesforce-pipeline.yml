@@ -1,15 +1,14 @@
 # ─────────────────────────────────────────────────────────────────────────────
 # Salesforce Pipeline — the reusable "worker"
 #
-# Never triggered directly. Environment workflows (sit.yml, later uat.yml /
-# prod.yml) and full-validate.yml call it with:
-#   - environment : GitHub Environment holding the org's secrets (SIT, UAT, PROD)
-#   - mode        : validate       → delta check-only deploy + tests (on PRs);
-#                                    saves the validation Id for quick deploy
-#                   deploy         → quick deploy the PR's validation if possible,
-#                                    otherwise a normal delta deploy with tests
-#                   full-validate  → check-only deploy of ALL of force-app (drift check)
-#   - base-ref    : commit/branch to diff against (not used by full-validate)
+# Never triggered directly. sit.yml calls it with:
+#   - environment : GitHub Environment holding the org's secrets (SIT)
+#   - mode        : validate → quick validate: check-only deploy of the changed
+#                              metadata + all local Apex tests (on PRs);
+#                              saves the validation Id for quick deploy
+#                   deploy   → quick deploy the PR's validation if possible,
+#                              otherwise a normal delta deploy with tests
+#   - base-ref    : commit/branch to diff against to find the changes
 # ─────────────────────────────────────────────────────────────────────────────
 name: Salesforce Pipeline (reusable)
 
@@ -17,18 +16,17 @@ on:
   workflow_call:
     inputs:
       environment:
-        description: GitHub Environment holding the org's secrets (SIT, UAT, PROD)
+        description: GitHub Environment holding the org's secrets (SIT)
         required: true
         type: string
       mode:
-        description: "validate | deploy | full-validate"
+        description: "validate | deploy"
         required: true
         type: string
       base-ref:
-        description: Commit or branch to diff against (delta modes only)
-        required: false
+        description: Commit or branch to diff against
+        required: true
         type: string
-        default: ""
 
 permissions:
   contents: read
@@ -90,12 +88,11 @@ jobs:
             --alias target-org
           rm -f "$KEY_FILE"
 
-      # ── 4. Work out what changed (delta modes only) ───────────────────────
+      # ── 4. Work out what changed ──────────────────────────────────────────
       #    Produces delta/package/package.xml (to deploy) and
       #    delta/destructiveChanges/destructiveChanges.xml (to delete).
       - name: Work out what changed (delta)
         id: delta
-        if: inputs.mode != 'full-validate'
         run: |
           # On the very first push of a branch there is no "before" commit (all zeros).
           if [[ "$BASE_REF" =~ ^0+$ ]]; then BASE_REF="HEAD~1"; fi
@@ -131,7 +128,7 @@ jobs:
             echo "### ℹ️ No Salesforce metadata changed — nothing to $MODE" >> "$GITHUB_STEP_SUMMARY"
           fi
 
-      # ── 5a. VALIDATE: delta check-only deploy + tests (PRs) ──────────────
+      # ── 5a. QUICK VALIDATE: delta check-only deploy + tests (PRs) ────────
       - name: Validate against org (check-only)
         id: validate
         if: inputs.mode == 'validate' && steps.delta.outputs.has_changes == 'true'
@@ -160,14 +157,7 @@ jobs:
           path: validation/deploy-id.txt
           retention-days: 10   # Salesforce only allows quick deploy within 10 days
 
-      # ── 5b. FULL VALIDATE: entire force-app, check-only + tests ───────────
-      - name: Full validation of force-app (check-only)
-        if: inputs.mode == 'full-validate'
-        run: |
-          scripts/ci/run-deploy.sh validate --target-org target-org \
-            --source-dir force-app --test-level RunLocalTests --wait 60
-
-      # ── 5c. DEPLOY: try quick deploy first ───────────────────────────────
+      # ── 5b. DEPLOY: try quick deploy first ───────────────────────────────
       - name: Find the PR's validation
         id: find
         if: inputs.mode == 'deploy' && steps.delta.outputs.has_changes == 'true'
@@ -210,7 +200,7 @@ jobs:
           sf project deploy quick --job-id "$VALIDATION_ID" --target-org target-org --wait 30
           echo "### ⚡ Quick deployed validation \`$VALIDATION_ID\`" >> "$GITHUB_STEP_SUMMARY"
 
-      # ── 5d. DEPLOY: normal delta deploy with tests (fallback) ────────────
+      # ── 5c. DEPLOY: normal delta deploy with tests (fallback) ────────────
       - name: Deploy to org (with tests)
         if: >-
           inputs.mode == 'deploy' &&
